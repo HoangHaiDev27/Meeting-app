@@ -1,0 +1,8 @@
+# Root (monorepo / BMAD)
+node_modules/
+.env
+.env.*
+!.env*.example
+playwright-report/
+test-results/
+.DS_Store

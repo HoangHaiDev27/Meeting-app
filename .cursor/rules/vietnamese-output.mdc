@@ -1,0 +1,10 @@
+---
+description: Mọi phản hồi và kết quả từ trợ lý AI dùng tiếng Việt
+alwaysApply: true
+---
+
+# Ngôn ngữ đầu ra
+
+- Trả lời và giải thích **luôn bằng tiếng Việt**, trừ khi người dùng yêu cầu rõ ràng ngôn ngữ khác (ví dụ đoạn code, tên API, thuật ngữ kỹ thuật giữ nguyên khi cần).
+- Bình luận trong code: ưu tiên tiếng Việt nếu dự án không có quy ước khác.
+- Thông báo lỗi, hướng dẫn từng bước, và tóm tắt thay đổi: **tiếng Việt**.
