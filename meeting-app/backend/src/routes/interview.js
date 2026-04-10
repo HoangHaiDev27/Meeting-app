@@ -1,5 +1,6 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const multer = require('multer');
 const Room = require('../models/Room');
 const { authMiddleware } = require('../middleware/auth');
 const openai = require('../services/openai');
@@ -11,6 +12,11 @@ const {
 
 const router = express.Router();
 router.use(authMiddleware);
+
+const uploadVoice = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 12 * 1024 * 1024 },
+});
 
 function normalizePhase(inv) {
   const p = inv?.sessionPhase;
@@ -39,6 +45,12 @@ function serializeInterview(inv, opts = {}) {
       aiSummaryForHost: '',
       aiSummaryUpdatedAt: null,
       aiSummaryError: '',
+      workflow: null,
+      workflowGeneratedAt: null,
+      transcripts: [],
+      voiceReportForHost: '',
+      voiceReportUpdatedAt: null,
+      voiceReportError: '',
     };
   }
   const base = {
@@ -54,15 +66,25 @@ function serializeInterview(inv, opts = {}) {
     sessionPhase: normalizePhase(inv),
     readinessReply: inv.readinessReply || '',
     replies: inv.replies || [],
+    workflow: inv.workflow ?? null,
+    workflowGeneratedAt: inv.workflowGeneratedAt || null,
   };
   if (forHost) {
     base.aiSummaryForHost = inv.aiSummaryForHost || '';
     base.aiSummaryUpdatedAt = inv.aiSummaryUpdatedAt || null;
     base.aiSummaryError = inv.aiSummaryError || '';
+    base.transcripts = inv.transcripts || [];
+    base.voiceReportForHost = inv.voiceReportForHost || '';
+    base.voiceReportUpdatedAt = inv.voiceReportUpdatedAt || null;
+    base.voiceReportError = inv.voiceReportError || '';
   } else {
     base.aiSummaryForHost = '';
     base.aiSummaryUpdatedAt = null;
     base.aiSummaryError = '';
+    base.transcripts = [];
+    base.voiceReportForHost = '';
+    base.voiceReportUpdatedAt = null;
+    base.voiceReportError = '';
   }
   return base;
 }
@@ -116,6 +138,113 @@ async function refreshAiSummary(room) {
   }
 }
 
+function stepIdForInterview(inv) {
+  const phase = normalizePhase(inv);
+  if (phase === 'readiness') return 'readiness';
+  if (phase === 'running') return `question_${inv.currentIndex ?? 0}`;
+  if (phase === 'finished') return 'finished';
+  return 'idle';
+}
+
+async function refreshVoiceReport(room) {
+  const inv = room.interview;
+  if (!inv) return;
+  if (!openai.voiceInterviewEnabled()) {
+    return;
+  }
+  try {
+    const report = await openai.buildVoiceInterviewReportForHost({
+      roomName: room.name,
+      questions: inv.questions || [],
+      readinessQuestion: READINESS_QUESTION_VI,
+      readinessReply: inv.readinessReply || '',
+      replies: inv.replies || [],
+      transcripts: inv.transcripts || [],
+      workflow: inv.workflow || null,
+    });
+    inv.voiceReportForHost = report;
+    inv.voiceReportUpdatedAt = new Date();
+    inv.voiceReportError = '';
+  } catch (e) {
+    inv.voiceReportError = e.message || 'OpenAI lỗi';
+    inv.voiceReportUpdatedAt = new Date();
+  }
+}
+
+/**
+ * Lưu trả lời (text hoặc sau Whisper), chuyển bước, AI line + tóm tắt + báo cáo voice.
+ * @param {'manual'|'whisper'} transcriptSource
+ */
+async function submitInterviewAnswer(room, replyText, transcriptSource = 'manual') {
+  if (!room.interview) room.interview = {};
+  const inv = room.interview;
+  const phase = normalizePhase(inv);
+  const qs = inv.questions ?? [];
+
+  if (!inv.awaitingAnswer) {
+    const err = new Error('Không có câu đang chờ xác nhận');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const stepId = stepIdForInterview(inv);
+  const trimmed =
+    typeof replyText === 'string' ? replyText.slice(0, 8000).trim() : '';
+
+  if (phase === 'readiness') {
+    inv.readinessReply = trimmed;
+    inv.sessionPhase = 'running';
+    inv.currentIndex = 0;
+    inv.awaitingAnswer = true;
+    inv.lastAiInterviewerLine = '';
+  } else if (phase === 'running') {
+    const i = inv.currentIndex ?? 0;
+    if (i < 0 || i >= qs.length) {
+      const err = new Error('Trạng thái câu hỏi không hợp lệ');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!inv.replies) inv.replies = [];
+    while (inv.replies.length <= i) {
+      inv.replies.push('');
+    }
+    inv.replies[i] = trimmed;
+
+    const next = i + 1;
+    if (next >= qs.length) {
+      inv.sessionPhase = 'finished';
+      inv.currentIndex = -1;
+      inv.awaitingAnswer = false;
+      inv.lastAiInterviewerLine = '';
+    } else {
+      inv.currentIndex = next;
+      inv.awaitingAnswer = true;
+      inv.lastAiInterviewerLine = '';
+    }
+  } else {
+    const err = new Error('Buổi phỏng vấn không đang diễn ra');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (trimmed) {
+    if (!inv.transcripts) inv.transcripts = [];
+    inv.transcripts.push({
+      stepId,
+      text: trimmed,
+      source: transcriptSource === 'whisper' ? 'whisper' : 'manual',
+      at: new Date(),
+    });
+  }
+
+  await room.save();
+
+  await applyAiInterviewerLine(room);
+  await refreshAiSummary(room);
+  await refreshVoiceReport(room);
+  await room.save();
+}
+
 function emitInterview(io, roomId, room) {
   if (!io) return;
   io.to(roomId).emit('interview-updated', {
@@ -127,11 +256,16 @@ function emitInterview(io, roomId, room) {
 function emitSummaryToHost(io, roomId, room) {
   if (!io) return;
   const hostId = room.hostId.toString();
+  const inv = room.interview || {};
   io.to(`user:${hostId}`).emit('interview-summary-host', {
     roomId,
-    aiSummaryForHost: room.interview?.aiSummaryForHost || '',
-    aiSummaryUpdatedAt: room.interview?.aiSummaryUpdatedAt || null,
-    aiSummaryError: room.interview?.aiSummaryError || '',
+    aiSummaryForHost: inv.aiSummaryForHost || '',
+    aiSummaryUpdatedAt: inv.aiSummaryUpdatedAt || null,
+    aiSummaryError: inv.aiSummaryError || '',
+    voiceReportForHost: inv.voiceReportForHost || '',
+    voiceReportUpdatedAt: inv.voiceReportUpdatedAt || null,
+    voiceReportError: inv.voiceReportError || '',
+    transcripts: inv.transcripts || [],
   });
 }
 
@@ -235,6 +369,10 @@ router.post('/session/:roomId/start', async (req, res) => {
     room.interview.aiSummaryForHost = '';
     room.interview.aiSummaryError = '';
     room.interview.aiSummaryUpdatedAt = null;
+    room.interview.transcripts = [];
+    room.interview.voiceReportForHost = '';
+    room.interview.voiceReportError = '';
+    room.interview.voiceReportUpdatedAt = null;
 
     await room.save();
 
@@ -276,56 +414,19 @@ router.post('/session/:roomId/answer-done', async (req, res) => {
       return res.status(403).json({ error: 'Bạn không phải ứng viên của phòng này' });
     }
 
-    if (!room.interview) room.interview = {};
-    const phase = normalizePhase(room.interview);
-    const qs = room.interview.questions ?? [];
-
-    if (!room.interview.awaitingAnswer) {
-      return res.status(400).json({ error: 'Không có câu đang chờ xác nhận' });
-    }
-
     const replyText =
       typeof req.body?.replyText === 'string'
         ? req.body.replyText.slice(0, 8000).trim()
         : '';
 
-    if (phase === 'readiness') {
-      room.interview.readinessReply = replyText;
-      room.interview.sessionPhase = 'running';
-      room.interview.currentIndex = 0;
-      room.interview.awaitingAnswer = true;
-      room.interview.lastAiInterviewerLine = '';
-    } else if (phase === 'running') {
-      const i = room.interview.currentIndex ?? 0;
-      if (i < 0 || i >= qs.length) {
-        return res.status(400).json({ error: 'Trạng thái câu hỏi không hợp lệ' });
+    try {
+      await submitInterviewAnswer(room, replyText, 'manual');
+    } catch (e) {
+      if (e.statusCode) {
+        return res.status(e.statusCode).json({ error: e.message });
       }
-      if (!room.interview.replies) room.interview.replies = [];
-      while (room.interview.replies.length <= i) {
-        room.interview.replies.push('');
-      }
-      room.interview.replies[i] = replyText;
-
-      const next = i + 1;
-      if (next >= qs.length) {
-        room.interview.sessionPhase = 'finished';
-        room.interview.currentIndex = -1;
-        room.interview.awaitingAnswer = false;
-        room.interview.lastAiInterviewerLine = '';
-      } else {
-        room.interview.currentIndex = next;
-        room.interview.awaitingAnswer = true;
-        room.interview.lastAiInterviewerLine = '';
-      }
-    } else {
-      return res.status(400).json({ error: 'Buổi phỏng vấn không đang diễn ra' });
+      throw e;
     }
-
-    await room.save();
-
-    await applyAiInterviewerLine(room);
-    await refreshAiSummary(room);
-    await room.save();
 
     const io = req.app.get('io');
     emitInterview(io, roomId, room);
@@ -387,6 +488,7 @@ router.post('/session/:roomId/next', async (req, res) => {
 
     await applyAiInterviewerLine(room);
     await refreshAiSummary(room);
+    await refreshVoiceReport(room);
     await room.save();
 
     const io = req.app.get('io');
@@ -399,6 +501,194 @@ router.post('/session/:roomId/next', async (req, res) => {
     return res.status(500).json({ error: 'Không chuyển câu được' });
   }
 });
+
+/** Chủ phòng: sinh workflow từ danh sách câu hỏi (JSON) */
+router.post('/session/:roomId/workflow', async (req, res) => {
+  try {
+    const { roomId } = req.params;
+    if (!mongoose.isValidObjectId(roomId)) {
+      return res.status(400).json({ error: 'roomId không hợp lệ' });
+    }
+
+    const room = await Room.findById(roomId);
+    const verr = requireInterviewRoom(room);
+    if (verr) return res.status(verr.status).json({ error: verr.error });
+
+    if (room.hostId.toString() !== req.userId.toString()) {
+      return res.status(403).json({ error: 'Chỉ chủ phòng' });
+    }
+
+    const qs = room.interview?.questions ?? [];
+    if (qs.length === 0) {
+      return res.status(400).json({ error: 'Chưa có câu hỏi' });
+    }
+
+    if (!room.interview) room.interview = {};
+    const workflow = await openai.generateInterviewWorkflow(qs);
+    room.interview.workflow = workflow;
+    room.interview.workflowGeneratedAt = new Date();
+
+    await room.save();
+
+    const io = req.app.get('io');
+    emitInterview(io, roomId, room);
+    emitSummaryToHost(io, roomId, room);
+
+    return res.json({
+      workflow,
+      interview: serializeInterview(room.interview, { forHost: true }),
+    });
+  } catch (err) {
+    const code = err.statusCode || 500;
+    console.error(err);
+    return res.status(code).json({ error: err.message || 'Không tạo workflow được' });
+  }
+});
+
+/** Metadata bước voice (ứng viên / chủ) */
+router.get('/session/:roomId/voice/current', async (req, res) => {
+  try {
+    const { roomId } = req.params;
+    if (!mongoose.isValidObjectId(roomId)) {
+      return res.status(400).json({ error: 'roomId không hợp lệ' });
+    }
+
+    const room = await Room.findById(roomId);
+    const verr = requireInterviewRoom(room);
+    if (verr) return res.status(verr.status).json({ error: verr.error });
+
+    const uid = req.userId.toString();
+    const isHost = room.hostId.toString() === uid;
+    const inviteId = room.inviteOnlyUserId?.toString();
+    if (!isHost && inviteId !== uid) {
+      return res.status(403).json({ error: 'Không có quyền xem' });
+    }
+
+    const inv = room.interview || {};
+    const phase = normalizePhase(inv);
+    return res.json({
+      voiceInterviewEnabled: openai.voiceInterviewEnabled(),
+      sessionPhase: phase,
+      awaitingAnswer: !!inv.awaitingAnswer,
+      currentIndex: inv.currentIndex ?? -1,
+      lastAiInterviewerLine: inv.lastAiInterviewerLine || '',
+      aiInterviewerEnabled: !!inv.aiInterviewerEnabled,
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: 'Lỗi server' });
+  }
+});
+
+/** TTS — lời phỏng vấn AI hiện tại (mp3) */
+router.get('/session/:roomId/voice/tts', async (req, res) => {
+  try {
+    const { roomId } = req.params;
+    if (!mongoose.isValidObjectId(roomId)) {
+      return res.status(400).json({ error: 'roomId không hợp lệ' });
+    }
+
+    const room = await Room.findById(roomId);
+    const verr = requireInterviewRoom(room);
+    if (verr) return res.status(verr.status).json({ error: verr.error });
+
+    const uid = req.userId.toString();
+    const isHost = room.hostId.toString() === uid;
+    const inviteId = room.inviteOnlyUserId?.toString();
+    if (!isHost && inviteId !== uid) {
+      return res.status(403).json({ error: 'Không có quyền' });
+    }
+
+    if (!openai.voiceInterviewEnabled()) {
+      return res.status(503).json({ error: 'Tính năng giọng nói tắt (VOICE_INTERVIEW_ENABLED=0)' });
+    }
+
+    const inv = room.interview || {};
+    if (!inv.aiInterviewerEnabled) {
+      return res.status(400).json({ error: 'Bật AI phỏng vấn để dùng TTS' });
+    }
+
+    const line = (inv.lastAiInterviewerLine || '').trim();
+    if (!line) {
+      return res.status(400).json({
+        error: 'Chưa có lời phỏng vấn — chờ AI sinh lời hoặc bấm Tạo lời AI',
+      });
+    }
+
+    const buf = await openai.textToSpeechMp3(line);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(buf);
+  } catch (err) {
+    const code = err.statusCode || 500;
+    console.error(err);
+    return res.status(code).json({ error: err.message || 'TTS lỗi' });
+  }
+});
+
+/** Ứng viên: upload audio → Whisper → cùng luồng answer-done */
+router.post(
+  '/session/:roomId/voice/answer',
+  uploadVoice.single('audio'),
+  async (req, res) => {
+    try {
+      const { roomId } = req.params;
+      if (!mongoose.isValidObjectId(roomId)) {
+        return res.status(400).json({ error: 'roomId không hợp lệ' });
+      }
+
+      const room = await Room.findById(roomId);
+      const verr = requireInterviewRoom(room);
+      if (verr) return res.status(verr.status).json({ error: verr.error });
+
+      const uid = req.userId.toString();
+      if (room.hostId.toString() === uid) {
+        return res.status(400).json({ error: 'Chỉ ứng viên gửi được' });
+      }
+
+      const inviteId = room.inviteOnlyUserId?.toString();
+      if (!inviteId || inviteId !== uid) {
+        return res.status(403).json({ error: 'Bạn không phải ứng viên của phòng này' });
+      }
+
+      if (!openai.voiceInterviewEnabled()) {
+        return res.status(503).json({ error: 'Tính năng giọng nói tắt (VOICE_INTERVIEW_ENABLED=0)' });
+      }
+
+      if (!req.file?.buffer) {
+        return res.status(400).json({ error: 'Thiếu file audio (field: audio)' });
+      }
+
+      const text = await openai.transcribeAudio(
+        req.file.buffer,
+        req.file.originalname || 'audio.webm',
+        req.file.mimetype
+      );
+
+      try {
+        await submitInterviewAnswer(room, text, 'whisper');
+      } catch (e) {
+        if (e.statusCode) {
+          return res.status(e.statusCode).json({ error: e.message });
+        }
+        throw e;
+      }
+
+      const io = req.app.get('io');
+      emitInterview(io, roomId, room);
+      emitSummaryToHost(io, roomId, room);
+
+      return res.json({
+        transcript: text,
+        interview: serializeInterview(room.interview, { forHost: false }),
+      });
+    } catch (err) {
+      const code = err.statusCode || 500;
+      console.error(err);
+      return res.status(code).json({ error: err.message || 'Không xử lý được audio' });
+    }
+  }
+);
 
 /** Sinh lời AI — chủ phòng; ứng viên được phép khi chủ không tham gia video + bật AI PV */
 router.post('/session/:roomId/ai-line', async (req, res) => {

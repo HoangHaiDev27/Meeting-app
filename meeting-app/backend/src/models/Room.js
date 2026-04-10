@@ -34,6 +34,29 @@ const interviewSchema = new mongoose.Schema(
     aiSummaryForHost: { type: String, default: '' },
     aiSummaryUpdatedAt: { type: Date, default: null },
     aiSummaryError: { type: String, default: '' },
+    /** Workflow JSON do AI sinh từ danh sách câu hỏi (bước readiness → câu hỏi → closing) */
+    workflow: { type: mongoose.Schema.Types.Mixed, default: null },
+    workflowGeneratedAt: { type: Date, default: null },
+    /** Bản ghi nhận dạng giọng (Whisper) + nguồn */
+    transcripts: {
+      type: [
+        {
+          stepId: { type: String, default: '' },
+          text: { type: String, default: '' },
+          source: {
+            type: String,
+            enum: ['whisper', 'manual'],
+            default: 'whisper',
+          },
+          at: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
+    /** Báo cáo chi tiết buổi PV (voice + transcript) — chỉ chủ xem */
+    voiceReportForHost: { type: String, default: '' },
+    voiceReportUpdatedAt: { type: Date, default: null },
+    voiceReportError: { type: String, default: '' },
   },
   { _id: false }
 );

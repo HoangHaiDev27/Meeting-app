@@ -34,6 +34,12 @@ const emptyInterview = (): InterviewState => ({
   aiSummaryForHost: "",
   aiSummaryUpdatedAt: null,
   aiSummaryError: "",
+  workflow: null,
+  workflowGeneratedAt: null,
+  transcripts: [],
+  voiceReportForHost: "",
+  voiceReportUpdatedAt: null,
+  voiceReportError: "",
 });
 
 type RoomDetail = {
@@ -184,6 +190,13 @@ export default function RoomPage() {
                 aiSummaryUpdatedAt:
                   next.aiSummaryUpdatedAt ?? keep.aiSummaryUpdatedAt,
                 aiSummaryError: next.aiSummaryError ?? keep.aiSummaryError ?? "",
+                voiceReportForHost:
+                  next.voiceReportForHost || keep.voiceReportForHost || "",
+                voiceReportUpdatedAt:
+                  next.voiceReportUpdatedAt ?? keep.voiceReportUpdatedAt,
+                voiceReportError:
+                  next.voiceReportError ?? keep.voiceReportError ?? "",
+                transcripts: keep.transcripts ?? [],
               },
             };
           }
@@ -199,6 +212,15 @@ export default function RoomPage() {
         aiSummaryForHost?: string;
         aiSummaryUpdatedAt?: string | null;
         aiSummaryError?: string;
+        voiceReportForHost?: string;
+        voiceReportUpdatedAt?: string | null;
+        voiceReportError?: string;
+        transcripts?: Array<{
+          stepId?: string;
+          text?: string;
+          source?: string;
+          at?: string;
+        }>;
       }) => {
         if (payload?.roomId && payload.roomId !== id) return;
         setRoom((prev) => {
@@ -208,9 +230,19 @@ export default function RoomPage() {
             ...prev,
             interview: {
               ...inv,
-              aiSummaryForHost: payload.aiSummaryForHost ?? "",
-              aiSummaryUpdatedAt: payload.aiSummaryUpdatedAt ?? null,
-              aiSummaryError: payload.aiSummaryError ?? "",
+              aiSummaryForHost: payload.aiSummaryForHost ?? inv.aiSummaryForHost ?? "",
+              aiSummaryUpdatedAt:
+                payload.aiSummaryUpdatedAt ?? inv.aiSummaryUpdatedAt ?? null,
+              aiSummaryError: payload.aiSummaryError ?? inv.aiSummaryError ?? "",
+              voiceReportForHost:
+                payload.voiceReportForHost ?? inv.voiceReportForHost ?? "",
+              voiceReportUpdatedAt:
+                payload.voiceReportUpdatedAt ?? inv.voiceReportUpdatedAt ?? null,
+              voiceReportError:
+                payload.voiceReportError ?? inv.voiceReportError ?? "",
+              transcripts: Array.isArray(payload.transcripts)
+                ? payload.transcripts
+                : inv.transcripts,
             },
           };
         });

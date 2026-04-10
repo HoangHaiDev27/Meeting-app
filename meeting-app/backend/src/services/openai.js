@@ -158,10 +158,178 @@ Không cho điểm, không khuyên tuyển hay loại — chỉ tóm tắt nội
   return text.trim();
 }
 
+/**
+ * Sinh workflow JSON từ danh sách câu hỏi (tiếng Việt).
+ * @param {string[]} questions
+ * @returns {Promise<{ version: number, steps: Array<{ id: string, type: string, order: number, questionIndex?: number, scriptHint?: string, suggestedDurationSec?: number }> }>}
+ */
+async function generateInterviewWorkflow(questions = []) {
+  const qs = Array.isArray(questions) ? questions.filter(Boolean) : [];
+  const system = `Bạn thiết kế luồng buổi phỏng vấn 1:1 dựa trên danh sách câu hỏi của chủ phòng.
+Trả lời CHỈ bằng JSON hợp lệ với cấu trúc:
+{
+  "version": 1,
+  "steps": [
+    { "id": "string_ngắn_snake", "type": "readiness", "order": 0, "scriptHint": "gợi ý nội dung bước khởi động", "suggestedDurationSec": 60 },
+    { "id": "...", "type": "question", "order": 1, "questionIndex": 0, "scriptHint": "...", "suggestedDurationSec": 120 },
+    ...,
+    { "id": "closing", "type": "closing", "order": N, "scriptHint": "cảm ơn và kết thúc", "suggestedDurationSec": 30 }
+  ]
+}
+- readiness: luôn có order 0.
+- Mỗi câu hỏi trong input là một bước type "question" với questionIndex 0..length-1 theo đúng thứ tự.
+- closing: bước cuối.
+- scriptHint: tiếng Việt, ngắn.`;
+
+  const user = `Danh sách câu hỏi (theo thứ tự):\n${qs.map((q, i) => `${i + 1}. ${q}`).join('\n')}`;
+
+  const text = await chat(
+    [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    { json: true }
+  );
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed.steps || !Array.isArray(parsed.steps)) {
+      throw new Error('Invalid workflow shape');
+    }
+    return parsed;
+  } catch (e) {
+    const err = new Error(e.message || 'Không parse được workflow');
+    err.statusCode = 502;
+    throw err;
+  }
+}
+
+function ttsModel() {
+  return process.env.OPENAI_TTS_MODEL?.trim() || 'tts-1';
+}
+
+function ttsVoice() {
+  return process.env.OPENAI_TTS_VOICE?.trim() || 'nova';
+}
+
+/**
+ * @param {string} text
+ * @returns {Promise<Buffer>} mp3
+ */
+async function textToSpeechMp3(text) {
+  const key = requireKey();
+  const body = {
+    model: ttsModel(),
+    voice: ttsVoice(),
+    input: String(text || '').slice(0, 4096),
+  };
+  const res = await fetch('https://api.openai.com/v1/audio/speech', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const err = new Error(errText || `TTS HTTP ${res.status}`);
+    err.statusCode = res.status >= 500 ? 502 : 400;
+    throw err;
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  return buf;
+}
+
+/**
+ * @param {Buffer} buffer
+ * @param {string} filename e.g. answer.webm
+ * @param {string} [mimetype]
+ * @returns {Promise<string>} transcript
+ */
+async function transcribeAudio(buffer, filename = 'audio.webm', mimetype) {
+  const key = requireKey();
+  const FormDataLib = require('form-data');
+  const form = new FormDataLib();
+  form.append('file', buffer, {
+    filename,
+    contentType: mimetype || 'application/octet-stream',
+  });
+  form.append('model', process.env.OPENAI_WHISPER_MODEL?.trim() || 'whisper-1');
+  form.append('language', 'vi');
+
+  const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      ...form.getHeaders(),
+    },
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.error?.message || data?.error || `Whisper HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.statusCode = res.status >= 500 ? 502 : 400;
+    throw err;
+  }
+  if (typeof data?.text !== 'string') {
+    const err = new Error('Whisper không trả text');
+    err.statusCode = 502;
+    throw err;
+  }
+  return data.text.trim();
+}
+
+/**
+ * Báo cáo chi tiết cho chủ phòng (voice + transcript + câu hỏi).
+ */
+async function buildVoiceInterviewReportForHost({
+  roomName = 'Buổi phỏng vấn',
+  questions = [],
+  readinessQuestion = '',
+  readinessReply = '',
+  replies = [],
+  transcripts = [],
+  workflow = null,
+}) {
+  const system = `Bạn viết báo cáo buổi phỏng vấn cho CHỦ PHÒNG (tiếng Việt).
+Cấu trúc rõ ràng: (1) Tóm tắt ngắn tổng quan (2) Theo từng câu/bước: nội dung chính từ ứng viên, gợi ý điểm cần lưu ý (không cho điểm số, không quyết định tuyển dụng).
+Nếu có transcript giọng nói, ưu tiên trích ý từ đó.`;
+
+  let user = `Tên buổi: ${roomName}\n\n`;
+  if (workflow?.steps?.length) {
+    user += `Workflow (tham khảo):\n${JSON.stringify(workflow.steps, null, 0).slice(0, 4000)}\n\n`;
+  }
+  user += `--- Khởi động ---\n${readinessQuestion}\nTrả lời: ${readinessReply || '(trống)'}\n\n`;
+  for (let i = 0; i < questions.length; i++) {
+    user += `--- Câu ${i + 1} ---\n${questions[i]}\nTrả lời ghi nhận: ${replies[i]?.trim() || '(trống)'}\n\n`;
+  }
+  if (transcripts?.length) {
+    user += `--- Transcript giọng (Whisper) ---\n${transcripts
+      .map((t) => `[${t.source || 'whisper'}] ${t.text}`)
+      .join('\n')}\n`;
+  }
+
+  const text = await chat([
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ]);
+  return text.trim();
+}
+
+function voiceInterviewEnabled() {
+  return process.env.VOICE_INTERVIEW_ENABLED !== '0';
+}
+
 module.exports = {
   buildInterviewerLine,
   analyzeInterviewFrame,
   summarizeInterviewAnswersForHost,
+  generateInterviewWorkflow,
+  textToSpeechMp3,
+  transcribeAudio,
+  buildVoiceInterviewReportForHost,
+  voiceInterviewEnabled,
   requireKey,
   model,
 };
