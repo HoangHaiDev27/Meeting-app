@@ -12,6 +12,8 @@ export type InterviewState = {
   currentIndex: number;
   awaitingAnswer: boolean;
   aiInterviewerEnabled: boolean;
+  /** false = chủ không bắt buộc vào LiveKit; chỉ điều phối + tóm tắt */
+  hostJoinsCall?: boolean;
   monitorEnabled: boolean;
   monitorRules: string;
   monitorRuleIds: string[];
@@ -180,6 +182,12 @@ export function InterviewPanel({
         Câu hỏi và rule đã chọn lúc <strong>tạo phòng</strong>. Sau khi bắt đầu: câu
         “sẵn sàng” trước, rồi từng câu — ứng viên bấm <strong>Đã trả lời xong</strong>{" "}
         để chuyển tiếp.
+        {interview.aiInterviewerEnabled && (
+          <span className="mt-1 block text-violet-800/90 dark:text-violet-200/95">
+            Lời phỏng vấn (AI) được <strong>tạo tự động</strong> khi bắt đầu và sau
+            mỗi lần ứng viên xác nhận xong.
+          </span>
+        )}
       </p>
 
       {q.length > 0 && (
@@ -243,28 +251,46 @@ export function InterviewPanel({
 
       {isHost && (
         <>
-          <div className="mb-3 flex flex-wrap gap-4">
-            <label className="flex cursor-pointer items-center gap-2 text-sm text-violet-900 dark:text-violet-200">
+          <div className="mb-3 flex flex-col gap-3">
+            <div className="flex flex-wrap gap-4">
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-violet-900 dark:text-violet-200">
+                <input
+                  type="checkbox"
+                  checked={interview.aiInterviewerEnabled}
+                  onChange={(e) =>
+                    saveToggles({ aiInterviewerEnabled: e.target.checked })
+                  }
+                  disabled={!!loading}
+                />
+                AI phỏng vấn (OpenAI đọc lời hỏi)
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-violet-900 dark:text-violet-200">
+                <input
+                  type="checkbox"
+                  checked={interview.monitorEnabled}
+                  onChange={(e) =>
+                    saveToggles({ monitorEnabled: e.target.checked })
+                  }
+                  disabled={!!loading}
+                />
+                Giám sát camera (AI Vision)
+              </label>
+            </div>
+            <label className="flex cursor-pointer items-start gap-2 text-sm text-violet-900 dark:text-violet-200">
               <input
                 type="checkbox"
-                checked={interview.aiInterviewerEnabled}
+                checked={interview.hostJoinsCall !== false}
                 onChange={(e) =>
-                  saveToggles({ aiInterviewerEnabled: e.target.checked })
+                  saveToggles({ hostJoinsCall: e.target.checked })
                 }
                 disabled={!!loading}
+                className="mt-0.5 accent-violet-600"
               />
-              AI phỏng vấn (OpenAI đọc lời hỏi)
-            </label>
-            <label className="flex cursor-pointer items-center gap-2 text-sm text-violet-900 dark:text-violet-200">
-              <input
-                type="checkbox"
-                checked={interview.monitorEnabled}
-                onChange={(e) =>
-                  saveToggles({ monitorEnabled: e.target.checked })
-                }
-                disabled={!!loading}
-              />
-              Giám sát camera (AI Vision)
+              <span>
+                Chủ phòng tham gia cuộc gọi video (LiveKit). Bỏ chọn nếu bạn{" "}
+                <strong>chỉ điều phối</strong> — ứng viên + AI phỏng vấn; bạn xem
+                tóm tắt tại đây.
+              </span>
             </label>
           </div>
 
@@ -286,8 +312,9 @@ export function InterviewPanel({
                   disabled={!!loading || !openAiConfigured}
                   onClick={aiLine}
                   className="rounded-full border border-violet-400 px-4 py-2 text-sm text-violet-900 disabled:opacity-50 dark:text-violet-100"
+                  title="Thường không cần — lời AI đã sinh tự động"
                 >
-                  {loading === "ai" ? "…" : "Tạo lời AI (câu hiện tại)"}
+                  {loading === "ai" ? "…" : "Tạo lại lời AI (câu hiện tại)"}
                 </button>
               )}
             {(phase === "readiness" || phase === "running") && (
@@ -323,6 +350,24 @@ export function InterviewPanel({
           )}
         </div>
       )}
+
+      {isInterviewee &&
+        interview.aiInterviewerEnabled &&
+        interview.hostJoinsCall === false &&
+        (phase === "readiness" || phase === "running") && (
+          <div className="mt-3">
+            <button
+              type="button"
+              disabled={!!loading || !openAiConfigured}
+              onClick={aiLine}
+              className="rounded-full border border-emerald-500/70 bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-900 disabled:opacity-50 dark:bg-emerald-950/50 dark:text-emerald-100"
+            >
+              {loading === "ai"
+                ? "…"
+                : "Tạo / làm mới lời AI (chủ phòng không vào video)"}
+            </button>
+          </div>
+        )}
 
       {showAnswerBtn && (
         <div className="mt-4 flex flex-col gap-2">

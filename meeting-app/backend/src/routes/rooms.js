@@ -61,6 +61,7 @@ router.post('/create', async (req, res) => {
         currentIndex: -1,
         awaitingAnswer: false,
         aiInterviewerEnabled: !!req.body.aiInterviewerEnabled,
+        hostJoinsCall: req.body.hostJoinsCall !== false,
         monitorEnabled: !!req.body.monitorEnabled,
         monitorRuleIds,
         monitorRules,

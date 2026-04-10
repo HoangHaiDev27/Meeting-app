@@ -10,6 +10,8 @@ const interviewSchema = new mongoose.Schema(
     awaitingAnswer: { type: Boolean, default: false },
     /** Bật chế độ AI đọc câu hỏi (lời người PV) */
     aiInterviewerEnabled: { type: Boolean, default: false },
+    /** false = chủ phòng chỉ điều phối / xem tóm tắt, không bắt buộc vào LiveKit */
+    hostJoinsCall: { type: Boolean, default: true },
     /** Bật giám sát khung hình camera ứng viên */
     monitorEnabled: { type: Boolean, default: false },
     /** Rule tùy chỉnh cho vision (tiếng Việt) */

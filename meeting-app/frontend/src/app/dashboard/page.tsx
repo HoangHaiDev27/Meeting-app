@@ -34,6 +34,8 @@ export default function DashboardPage() {
   );
   const [createAiPv, setCreateAiPv] = useState(true);
   const [createMonitor, setCreateMonitor] = useState(true);
+  /** true = chủ chỉ điều phối ngoài, không tham gia video */
+  const [delegateOnly, setDelegateOnly] = useState(false);
 
   useEffect(() => {
     if (!getToken()) {
@@ -102,6 +104,7 @@ export default function DashboardPage() {
         body.monitorRuleIds = interviewPayload.monitorRuleIds;
         body.aiInterviewerEnabled = interviewPayload.aiInterviewerEnabled;
         body.monitorEnabled = interviewPayload.monitorEnabled;
+        body.hostJoinsCall = !delegateOnly;
       }
 
       const data = await apiFetch<{ room: RoomBrief }>("/rooms/create", {
@@ -312,6 +315,19 @@ export default function DashboardPage() {
                     Bật giám sát camera (Vision)
                   </label>
                 </div>
+
+                <label className="flex cursor-pointer items-start gap-2 text-sm text-slate-800 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={delegateOnly}
+                    onChange={(e) => setDelegateOnly(e.target.checked)}
+                    className="mt-0.5 accent-violet-600"
+                  />
+                  <span>
+                    Chỉ điều phối — <strong>không tham gia</strong> cuộc gọi video
+                    (ứng viên + AI phỏng vấn; bạn xem tóm tắt trên trang phòng)
+                  </span>
+                </label>
               </div>
             )}
 

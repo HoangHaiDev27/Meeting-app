@@ -28,6 +28,7 @@ function serializeInterview(inv, opts = {}) {
       currentIndex: -1,
       awaitingAnswer: false,
       aiInterviewerEnabled: false,
+      hostJoinsCall: true,
       monitorEnabled: false,
       monitorRules: '',
       monitorRuleIds: [],
@@ -45,6 +46,7 @@ function serializeInterview(inv, opts = {}) {
     currentIndex: inv.currentIndex ?? -1,
     awaitingAnswer: !!inv.awaitingAnswer,
     aiInterviewerEnabled: !!inv.aiInterviewerEnabled,
+    hostJoinsCall: inv.hostJoinsCall !== false,
     monitorEnabled: !!inv.monitorEnabled,
     monitorRules: inv.monitorRules || '',
     monitorRuleIds: inv.monitorRuleIds || [],
@@ -63,6 +65,34 @@ function serializeInterview(inv, opts = {}) {
     base.aiSummaryError = '';
   }
   return base;
+}
+
+/** Sinh lời AI cho câu hiện tại (readiness hoặc running); bỏ qua nếu tắt AI PV */
+async function applyAiInterviewerLine(room) {
+  const inv = room.interview;
+  if (!inv?.aiInterviewerEnabled) return;
+  const phase = normalizePhase(inv);
+  if (phase === 'finished') {
+    inv.lastAiInterviewerLine = '';
+    return;
+  }
+  const qs = inv.questions || [];
+  const idx = inv.currentIndex ?? -1;
+  let qtext;
+  if (phase === 'readiness') {
+    qtext = READINESS_QUESTION_VI;
+  } else if (phase === 'running' && idx >= 0 && idx < qs.length) {
+    qtext = qs[idx];
+  } else {
+    inv.lastAiInterviewerLine = '';
+    return;
+  }
+  try {
+    inv.lastAiInterviewerLine = await openai.buildInterviewerLine(qtext);
+  } catch (e) {
+    inv.lastAiInterviewerLine = '';
+    console.error(e);
+  }
 }
 
 async function refreshAiSummary(room) {
@@ -132,6 +162,7 @@ router.put('/session/:roomId', async (req, res) => {
     const {
       questions,
       aiInterviewerEnabled,
+      hostJoinsCall,
       monitorEnabled,
       monitorRules,
       monitorRuleIds,
@@ -146,6 +177,9 @@ router.put('/session/:roomId', async (req, res) => {
     }
     if (typeof aiInterviewerEnabled === 'boolean') {
       room.interview.aiInterviewerEnabled = aiInterviewerEnabled;
+    }
+    if (typeof hostJoinsCall === 'boolean') {
+      room.interview.hostJoinsCall = hostJoinsCall;
     }
     if (typeof monitorEnabled === 'boolean') {
       room.interview.monitorEnabled = monitorEnabled;
@@ -203,6 +237,12 @@ router.post('/session/:roomId/start', async (req, res) => {
     room.interview.aiSummaryUpdatedAt = null;
 
     await room.save();
+
+    if (room.interview.aiInterviewerEnabled) {
+      await applyAiInterviewerLine(room);
+      await room.save();
+    }
+
     const io = req.app.get('io');
     emitInterview(io, roomId, room);
     emitSummaryToHost(io, roomId, room);
@@ -283,6 +323,7 @@ router.post('/session/:roomId/answer-done', async (req, res) => {
 
     await room.save();
 
+    await applyAiInterviewerLine(room);
     await refreshAiSummary(room);
     await room.save();
 
@@ -344,6 +385,7 @@ router.post('/session/:roomId/next', async (req, res) => {
 
     await room.save();
 
+    await applyAiInterviewerLine(room);
     await refreshAiSummary(room);
     await room.save();
 
@@ -358,7 +400,7 @@ router.post('/session/:roomId/next', async (req, res) => {
   }
 });
 
-/** Chủ phòng: sinh lời AI — cả bước “sẵn sàng” và câu hỏi thật */
+/** Sinh lời AI — chủ phòng; ứng viên được phép khi chủ không tham gia video + bật AI PV */
 router.post('/session/:roomId/ai-line', async (req, res) => {
   try {
     const { roomId } = req.params;
@@ -370,33 +412,51 @@ router.post('/session/:roomId/ai-line', async (req, res) => {
     const verr = requireInterviewRoom(room);
     if (verr) return res.status(verr.status).json({ error: verr.error });
 
-    if (room.hostId.toString() !== req.userId.toString()) {
-      return res.status(403).json({ error: 'Chỉ chủ phòng' });
+    const uid = req.userId.toString();
+    const isHost = room.hostId.toString() === uid;
+    const inviteId = room.inviteOnlyUserId?.toString();
+    const isInvitee = inviteId && inviteId === uid;
+    if (!room.interview) room.interview = {};
+    const inv = room.interview;
+    const canInviteeAi =
+      isInvitee &&
+      inv.hostJoinsCall === false &&
+      inv.aiInterviewerEnabled;
+
+    if (!isHost && !canInviteeAi) {
+      return res.status(403).json({
+        error: isInvitee
+          ? 'Chỉ chủ phòng hoặc ứng viên (khi chủ không tham gia video) mới tạo lời AI'
+          : 'Chỉ chủ phòng',
+      });
     }
 
-    if (!room.interview) room.interview = {};
-    const phase = normalizePhase(room.interview);
-    const qs = room.interview.questions ?? [];
-    const idx = room.interview.currentIndex ?? -1;
-
-    let qtext;
-    if (phase === 'readiness') {
-      qtext = READINESS_QUESTION_VI;
-    } else if (phase === 'running' && idx >= 0 && idx < qs.length) {
-      qtext = qs[idx];
-    } else {
+    if (!inv.aiInterviewerEnabled) {
+      return res.status(400).json({ error: 'Chưa bật AI phỏng vấn' });
+    }
+    const phase = normalizePhase(inv);
+    const qs = inv.questions ?? [];
+    const idx = inv.currentIndex ?? -1;
+    const hasQuestion =
+      phase === 'readiness' ||
+      (phase === 'running' && idx >= 0 && idx < qs.length);
+    if (!hasQuestion) {
       return res.status(400).json({ error: 'Không có câu hiện tại để tạo lời AI' });
     }
+    await applyAiInterviewerLine(room);
 
-    const line = await openai.buildInterviewerLine(qtext);
-    room.interview.lastAiInterviewerLine = line;
     await room.save();
 
     const io = req.app.get('io');
     emitInterview(io, roomId, room);
     emitSummaryToHost(io, roomId, room);
 
-    return res.json({ line, interview: serializeInterview(room.interview, { forHost: true }) });
+    const line = inv.lastAiInterviewerLine || '';
+    const forHost = isHost;
+    return res.json({
+      line,
+      interview: serializeInterview(room.interview, { forHost }),
+    });
   } catch (err) {
     const code = err.statusCode || 500;
     console.error(err);

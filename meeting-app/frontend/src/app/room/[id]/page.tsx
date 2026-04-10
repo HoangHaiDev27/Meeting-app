@@ -23,6 +23,7 @@ const emptyInterview = (): InterviewState => ({
   currentIndex: -1,
   awaitingAnswer: false,
   aiInterviewerEnabled: false,
+  hostJoinsCall: true,
   monitorEnabled: false,
   monitorRules: "",
   monitorRuleIds: [],
@@ -321,6 +322,8 @@ export default function RoomPage() {
     room.inviteOnlyUserId === currentUserId &&
     !room?.isHost;
 
+  const hostJoinsCall = interviewState.hostJoinsCall !== false;
+
   const visionEnabled =
     !!room?.isHost &&
     isInterview &&
@@ -461,19 +464,34 @@ export default function RoomPage() {
 
         <section className="ui-card">
           <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
-            Sẵn sàng tham gia?
+            {isInterview &&
+            room?.isHost &&
+            !hostJoinsCall
+              ? "Ứng viên tham gia video"
+              : "Sẵn sàng tham gia?"}
           </h2>
           <p className="mb-6 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            Camera và mic sẽ bật khi vào phòng. Cần cấu hình{" "}
-            <code className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800 dark:bg-slate-800 dark:text-slate-200">
-              LIVEKIT_*
-            </code>{" "}
-            trên server.
-            {isInterview && (
+            {isInterview && room?.isHost && !hostJoinsCall ? (
               <>
-                {" "}
-                Phòng phỏng vấn: chỉ bạn và <strong>một</strong> ứng viên được
-                mời.
+                Bạn đã chọn <strong>chỉ điều phối ngoài</strong> — không cần vào
+                cuộc gọi video. Ứng viên vào phòng và làm phỏng vấn với AI; bạn
+                theo dõi tóm tắt ở khối phỏng vấn phía trên. Bạn vẫn có thể vào
+                xem video nếu muốn (tùy chọn).
+              </>
+            ) : (
+              <>
+                Camera và mic sẽ bật khi vào phòng. Cần cấu hình{" "}
+                <code className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                  LIVEKIT_*
+                </code>{" "}
+                trên server.
+                {isInterview && (
+                  <>
+                    {" "}
+                    Phòng phỏng vấn: chỉ bạn và{" "}
+                    <strong>một</strong> ứng viên được mời.
+                  </>
+                )}
               </>
             )}
           </p>
@@ -484,7 +502,11 @@ export default function RoomPage() {
               disabled={lkLoading || endingMeeting}
               className="ui-btn-primary min-h-12 min-w-[160px] rounded-full px-8"
             >
-              {lkLoading ? "Đang kết nối…" : "Tham gia cuộc gọi"}
+              {lkLoading
+                ? "Đang kết nối…"
+                : isInterview && room?.isHost && !hostJoinsCall
+                  ? "Vào xem video (tùy chọn)"
+                  : "Tham gia cuộc gọi"}
             </button>
             {room?.isHost && (
               <button
